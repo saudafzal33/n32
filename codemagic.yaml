@@ -1,0 +1,89 @@
+workflows:
+  android-debug:
+    name: Android Debug APK (Generated Project)
+    max_build_duration: 60
+    environment:
+      flutter: stable
+      vars:
+        APP_ID: "com.nutriwalk.ai"
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: "main"
+          include: true
+          source: true
+    scripts:
+      - name: Flutter version
+        script: |
+          set -e
+          flutter --version
+          flutter doctor -v
+
+      - name: Generate fresh Flutter Android project
+        script: |
+          set -e
+          rm -rf /tmp/nutriwalk_build
+          flutter create -t app /tmp/nutriwalk_build --org com.nutriwalk --project-name nutriwalk_ai --platforms=android
+
+          # Inject your app sources into the generated project
+          rsync -a --delete "$CM_BUILD_DIR/lib/" /tmp/nutriwalk_build/lib/
+          rsync -a --delete "$CM_BUILD_DIR/assets/" /tmp/nutriwalk_build/assets/
+          cp "$CM_BUILD_DIR/pubspec.yaml" /tmp/nutriwalk_build/pubspec.yaml
+
+      - name: Enable core library desugaring (flutter_local_notifications)
+        script: |
+          set -e
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("/tmp/nutriwalk_build/android/app/build.gradle")
+          txt = p.read_text(encoding="utf-8")
+
+          # Ensure compileOptions has coreLibraryDesugaringEnabled true
+          if "compileOptions" in txt:
+              def repl(m):
+                  block = m.group(0)
+                  if "coreLibraryDesugaringEnabled" not in block:
+                      # Insert just before closing brace of compileOptions
+                      block = block[:-1] + "        coreLibraryDesugaringEnabled true\n    }"
+                  # Ensure Java 1.8 compat (required for desugaring)
+                  if "sourceCompatibility" not in block:
+                      block = block.replace("compileOptions {", "compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8")
+                  return block
+              txt = re.sub(r"compileOptions\s*\{[\s\S]*?\}", repl, txt, count=1)
+          else:
+              # Fallback: add compileOptions into android block if missing (rare)
+              txt = txt.replace("android {", "android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n        coreLibraryDesugaringEnabled true\n    }\n")
+
+          # Ensure dependency exists
+          if "coreLibraryDesugaring" not in txt:
+              txt = re.sub(r"dependencies\s*\{", "dependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'\n", txt, count=1)
+          elif "desugar_jdk_libs" not in txt:
+              # If configuration exists but empty, add the dependency
+              txt = re.sub(r"dependencies\s*\{", "dependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'\n", txt, count=1)
+
+          p.write_text(txt, encoding="utf-8")
+          print("Patched:", p)
+          # print snippet for logs
+          lines = txt.splitlines()
+          for i, line in enumerate(lines[:220], 1):
+              if "coreLibraryDesugaring" in line or "coreLibraryDesugaringEnabled" in line:
+                  print(f"{i:04d}: {line}")
+          PY
+
+      - name: Get packages
+        script: |
+          set -e
+          cd /tmp/nutriwalk_build
+          flutter pub get
+
+      - name: Build debug APK
+        script: |
+          set -e
+          cd /tmp/nutriwalk_build
+          flutter build apk --debug
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+          cp build/app/outputs/flutter-apk/app-debug.apk "$CM_BUILD_DIR/artifacts/"
+
+    artifacts:
+      - artifacts/app-debug.apk
